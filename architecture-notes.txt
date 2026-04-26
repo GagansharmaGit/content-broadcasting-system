@@ -1,0 +1,106 @@
+ARCHITECTURE NOTES — Content Broadcasting System
+=================================================
+
+1. AUTHENTICATION & RBAC FLOW
+------------------------------
+- JWT-based dual-token strategy: short-lived access tokens (15m) and long-lived refresh tokens (7d).
+- On login, both tokens are issued. The refresh token is stored in the database (users.refresh_token).
+- On refresh, the stored token is compared to the provided one. If valid, both tokens are rotated (new
+  refresh token replaces the old one in DB), preventing replay attacks.
+- On logout, the refresh token is deleted from the database, invalidating the session completely.
+- Access tokens are verified on every protected route via the authMiddleware.
+- RBAC is enforced via the roleGuard factory middleware, which checks req.user.role against
+  the allowed roles for each route. Principal and teacher routes are strictly separated.
+
+2. SUBJECT-BASED SYSTEM DESIGN
+--------------------------------
+- Each piece of content belongs to a subject (e.g., maths, science).
+- When content is uploaded, the system auto-creates or reuses a ContentSlot for that subject.
+- Each ContentSlot represents a broadcast channel for one subject.
+- ContentSchedule rows link content items to their slot, recording rotation_order and duration.
+
+3. UPLOAD HANDLING APPROACH
+-----------------------------
+- Multer is used for multipart/form-data file uploads.
+- File filter enforces allowed MIME types: image/jpeg, image/png, image/gif.
+- File size is capped at MAX_FILE_SIZE_MB (default 10MB) enforced by Multer limits.
+- Files are saved to the /uploads directory with a unique timestamped filename.
+- File metadata (url, type, size) is stored in the content table.
+- Files are served statically via Express at /uploads/:filename.
+
+4. APPROVAL WORKFLOW DESIGN
+-----------------------------
+- All uploaded content starts in "pending" status.
+- Only a principal can approve or reject pending content.
+- Approval sets status to "approved", stores approved_by (principal id) and approved_at.
+- Rejection sets status to "rejected" and stores the rejection_reason.
+- Once approved, content is eligible for broadcasting only within its start_time/end_time window.
+- Teachers can view the status and rejection_reason of their own uploads.
+
+5. SCHEDULING / ROTATION LOGIC (VERY IMPORTANT)
+------------------------------------------------
+- The public GET /api/content/live/:teacherId endpoint returns the currently active content.
+- Algorithm (SchedulingService.getLiveContent):
+    a. Fetch all approved content for the teacher where now >= start_time AND now <= end_time.
+    b. Group filtered content by subject.
+    c. For each subject, fetch ContentSchedule entries and sort by rotation_order.
+    d. Compute total cycle duration = sum of all (duration * 60) in seconds.
+    e. Compute elapsed = floor(Date.now() / 1000) % totalCycleSeconds.
+    f. Walk the rotation list, accumulating durations, until the slot containing `elapsed` is found.
+    g. Return that content item.
+- This approach is stateless: no cron jobs or timers needed. The current time deterministically
+  selects the active item. The rotation loops infinitely.
+- Edge cases handled:
+    * No approved content → return null (responds with "No content available").
+    * Approved but outside time window → filtered out before rotation.
+    * No schedule entry for a content item → skipped.
+    * Invalid teacherId or non-teacher id → return null.
+    * Subject query param provided → only that subject's rotation is evaluated.
+
+6. DATABASE DESIGN DECISIONS
+------------------------------
+- PostgreSQL with Drizzle ORM (type-safe, no magic, close to SQL).
+- UUIDs as primary keys for all tables (avoids sequential enumeration).
+- Foreign keys with cascading deletes on content_schedule → content.
+- refresh_token stored directly in users table (simple; for high scale, a separate sessions table
+  with hashing would be preferred).
+- start_time / end_time are nullable timestamps on content; null = not scheduled = not broadcastable.
+- content_status is a PostgreSQL enum for type safety at the DB level.
+
+7. FOLDER STRUCTURE
+--------------------
+src/
+  config/       — Database connection (Drizzle + pg Pool)
+  common/       — Shared utilities: ApiResponse, ApiError, interceptors, middlewares
+  db/           — Drizzle schema definitions, migrations, seed script
+  modules/      — Feature modules (auth, content, upload, scheduling)
+    [module]/
+      [module].controller.ts
+      [module].service.ts
+      [module].routes.ts
+      dto/
+  utils/        — Logger, JWT utils, hash utils
+  types/        — Express type augmentations
+  main.ts       — Bootstrap
+  app.ts        — Express app factory
+
+8. MIDDLEWARE USAGE
+--------------------
+- requestInterceptor: logs every request with method, URL, status, and response time.
+- authMiddleware: extracts and verifies the Bearer access token, populates req.user.
+- roleGuard(role): RBAC factory; blocks requests with insufficient role.
+- validate(schema): Zod schema validation for request bodies. Returns 400 on failure.
+- errorMiddleware: Catches all errors. Operational ApiErrors return their status + message.
+  Unexpected errors are logged and a generic 500 is returned.
+
+9. SCALABILITY APPROACH
+-------------------------
+- Stateless JWT auth makes horizontal scaling trivial (any instance can verify tokens).
+- Scheduling logic is pure computation — no shared state or timers between instances.
+- For production scale, consider:
+    * Redis: Cache /content/live responses (TTL = current slot's remaining duration).
+    * Rate limiting: express-rate-limit on the public /live endpoint (e.g., 60 req/min/IP).
+    * S3: Replace local disk storage with S3/CloudFront for distributed file serving.
+    * Separate sessions table with hashed refresh tokens for multi-device revocation.
+    * Read replicas: Content queries are read-heavy; separate read replica would help.
+    * Message queue (BullMQ/SQS): For approval notification emails to teachers.
